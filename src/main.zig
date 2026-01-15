@@ -1,7 +1,7 @@
 const std = @import("std");
+const Seriez = @import("seriez").Seriez;
 const Io = std.Io;
 
-const Seriez = @import("seriez").Seriez;
 
 pub fn main(init: std.process.Init) !void {
     // Prints to stderr, unbuffered, ignoring potential errors.
@@ -31,8 +31,13 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     try seriez.init(io, arena);
+    defer seriez.deinit(.{});
+
     try seriez.loadCsv(args[1]);
     try seriez.dumpCsvActive("out/out.csv");
+    const action = try seriez.commonAction(.moving_avg, 3);
+    try seriez.applyTransform(action);
+    try seriez.dumpCsvActive("out/out2.csv");
 
     try stdout_writer.flush(); // Don't forget to flush!
 }

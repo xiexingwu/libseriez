@@ -71,22 +71,53 @@ pub fn deinit(self: *Seriez, opts: struct {
     if (opts.write_history) {
         unreachable;
     }
-    self.arena_allocator.reset(.{.free_all});
+    _ = self.arena_allocator.reset(.free_all);
     self.arena_allocator.deinit();
 }
 
-const Action = union(ActionTag) {
-    /// Initial state of root node
+pub const Action = union(ActionTag) {
+    /// Initial state of root node.
     none: void,
-    /// Load data into node
+    /// Load data into node.
     load: void,
-    /// Apply an odd-length array of stencil weights, centred on the node to be processed.
-    stencil: []f64,
+    /// Apply an array of stencil weights.
+    stencil: Stencil,
 
     const ActionTag = enum {
         none,
         load,
         stencil,
+    };
+
+    pub const Stencil = struct {
+        /// Sum weights applied to the neighbouring values.
+        weights: []f64,
+        position: Position,
+        boundary: Boundary,
+        const Boundary = enum {
+            /// If a non-zero weight is outside the time series, the stencil output is nan.
+            nan,
+            /// If a non-zero weight is outside the time series, the ghost value is considered 0.
+            zero,
+            /// If a non-zero weight is outside the time series, the ghost values is the closest data value.
+            flat,
+            /// If a non-zero weight is outside the time series, the ghost values are x_{-i} = x_{i}.
+            reflect,
+            /// If a non-zero weight is outside the time series, the ghost values are x_{-i} = - x_{i}.
+            rotate,
+        };
+        const Position = enum {
+            /// The processed node is centred on the stencil.
+            centre,
+            /// The processed node is on the head-end (lower index) of the stencil.
+            head,
+            /// The processed node is on the tail-end (higher index) of the stencil.
+            tail,
+        };
+    };
+
+    pub const Error = error{
+        InvalidParameter,
     };
 
     pub fn applyToData(action: Action, data: *Data) void {
@@ -120,25 +151,186 @@ const Data = struct {
     };
 };
 
-pub fn applyTransform(self: *Seriez, action: Action) void {
-    switch (action) {
-        .none => unreachable,
-        .stencil => {},
+pub fn commonAction(seriez: *Seriez, common: enum { moving_avg }, parameter: u8) !Action {
+    switch (common) {
+        .moving_avg => {
+            if (parameter % 2 == 0) return Action.Error.InvalidParameter;
+            const weights = try seriez.arena.alloc(f64, parameter);
+            const weight: f64 = 1 / @as(f64, @floatFromInt(parameter));
+            @memset(weights, weight);
+            const stencil: Action.Stencil = .{
+                .boundary = .flat,
+                .position = .centre,
+                .weights = weights,
+            };
+            return .{ .stencil = stencil };
+        },
+    }
+}
+
+fn applyStencil(seriez: *Seriez, stencil: Action.Stencil) !std.ArrayList(f64) {
+    // Centred stencil only makes sense if weights.len is odd
+    if (stencil.position == .centre) std.debug.assert(stencil.weights.len % 2 == 1);
+
+    const y_old = seriez.history_live.snapshot.?.y;
+
+    // Pad old_y with ghost cells so we can apply the stencil with the same formula.
+    var y_pad = try y_old.clone(seriez.arena);
+    defer y_pad.deinit(seriez.arena);
+
+    // First make space for the ghost cells, then place the array in the right location
+    const weights = stencil.weights;
+    const len_weights = weights.len;
+    const len_items = y_old.items.len;
+    try y_pad.ensureTotalCapacityPrecise(seriez.arena, len_items + len_weights - 1);
+    y_pad.expandToCapacity();
+    switch (stencil.position) {
+        .centre => {
+            y_pad.replaceRangeAssumeCapacity(len_weights / 2, len_items, y_old.items);
+        },
+        .head => y_pad.replaceRangeAssumeCapacity(0, len_items, y_old.items),
+        .tail => y_pad.replaceRangeAssumeCapacity(len_weights, len_items, y_old.items),
     }
 
-    const history_new = self.arena.create(History) catch {
+    // Then fill the ghost cells.
+    // Layout is as below, where
+    //      "|" denotes array bound
+    //      "<" and ">" denote first/last cells of data
+    //      "g" denotes ghost cells
+    //      "y" denotes data of y_old
+    // |g><---y---><g| : centre
+    // |-g-><---y--->| : tail
+    // |<---y---><-g-| : head
+    // |<-w->| : sliding window
+    switch (stencil.boundary) {
+        .nan, .zero, .flat => |boundary| {
+            var fill_value: f64 = switch (boundary) {
+                .nan => std.math.nan(f64),
+                .zero => 0,
+                .flat => y_old.items[0],
+                else => unreachable,
+            };
+
+            // Init ghost ptr to start location, fill half, move ptr if needed, then fill other half
+            var ptr: [*]f64 = (&y_pad.items[0])[0..1];
+            if (stencil.position == .tail) ptr += len_items;
+            @memset(ptr[0 .. len_weights / 2], fill_value);
+            if (stencil.position == .centre) ptr += len_items;
+            if (boundary == .flat) fill_value = y_old.items[len_items - 1];
+            @memset(ptr[len_weights / 2 .. len_weights], fill_value);
+        },
+
+        .reflect, .rotate => |boundary| {
+            const fill_sign: f64 = switch (boundary) {
+                .reflect => 1,
+                .rotate => -1,
+                else => unreachable,
+            };
+
+            // Init ghost & y pointers to each side of boundary y element, respectively.
+            // Then set their travel directions
+            var g_ptr: [*]f64, var y_ptr: [*]f64 = .{
+                (&y_pad.items[len_weights / 2 - 1])[0..1],
+                (&y_pad.items[len_weights / 2 + 1])[0..1],
+            };
+            var g_dir: i2 = -1;
+            var y_dir: i2 = 1;
+
+            if (stencil.position == .tail) {
+                g_ptr += len_weights / 2;
+                y_ptr += len_weights / 2;
+            } else if (stencil.position == .head) {
+                g_ptr += len_items - (len_weights / 2 - 1) + 1;
+                y_ptr += len_items - (len_weights / 2 + 1) - 1;
+                g_dir = 1;
+                y_dir = -1;
+            }
+
+            // Fill half the ghost cells
+            var i: usize = 0;
+            while (i < len_weights / 2) : ({
+                i += 1;
+                g_ptr = increment_ptr(f64, g_ptr, g_dir);
+                y_ptr = increment_ptr(f64, y_ptr, y_dir);
+            }) {
+                g_ptr[0] = fill_sign * y_ptr[0];
+            }
+
+            // Update ptr position & direction for centred stencil to other side.
+            // Then fill remaining half.
+            if (stencil.position == .centre) {
+                g_ptr += len_items + (len_weights / 2 + 1) + 1;
+                y_ptr += len_items - (len_weights / 2 + 1) - 1;
+                g_dir, y_dir = .{ 1, -1 };
+            }
+            while (i < len_weights) : ({
+                i += 1;
+                g_ptr = increment_ptr(f64, g_ptr, g_dir);
+                y_ptr = increment_ptr(f64, y_ptr, y_dir);
+            }) {
+                g_ptr[0] = fill_sign * y_ptr[0];
+            }
+        },
+    }
+
+    // Apply stencil
+    const y_new = try y_old.clone(seriez.arena);
+    @memset(y_new.items, 0);
+    for (0..len_items) |i_new| {
+        std.debug.assert(y_new.items[i_new] == 0);
+        std.debug.print("{}:\n", .{i_new});
+        // std.debug.print("\t {} {} {}\n", .{ y_pad.items[i_new], y_pad.items[i_new + 1], y_pad.items[i_new + 2] });
+        // std.debug.print("\t {} {} {}\n", .{ weights[0], weights[1], weights[2] });
+        for (0..len_weights) |i_weight| {
+            var i_pad: usize = i_new + i_weight;
+            switch (stencil.position) {
+                .tail => {
+                    i_pad += len_weights - 1;
+                },
+                .centre => {
+                    i_pad += len_weights / 2 - 1;
+                },
+                .head => {},
+            }
+            std.debug.print("\t p{} + w{} => n{}\n", .{ i_pad, i_weight, i_new });
+            y_new.items[i_new] += y_pad.items[i_pad] * weights[i_weight];
+        }
+    }
+
+    // DEBUG
+    for (y_new.items, 0..) |item, i| {
+        std.debug.print("{}: {}\n", .{ i, item });
+    }
+    return y_new;
+}
+
+pub fn applyTransform(seriez: *Seriez, action: Action) !void {
+    const array = switch (action) {
+        .none, .load => unreachable,
+        .stencil => |stencil| try seriez.applyStencil(stencil),
+    };
+    const data = try seriez.arena.create(Data);
+    data.* = .{
+        .x = null,
+        .y = array,
+        .type = .series,
+        .stale = false,
+    };
+
+    const history_new = seriez.arena.create(History) catch {
         std.debug.print("Out of Memory trying to create new history.\n", .{});
         // TODO: shutdown gracefully
-        self.deinit(.{ .write_history = true });
+        seriez.deinit(.{ .write_history = true });
         unreachable;
     };
 
     history_new.* = .{
-        .parent = self.history_live,
+        .parent = seriez.history_live,
         .children = null,
         .action = action,
+        .snapshot = data,
     };
-    self.history_live = history_new;
+    seriez.history_live = history_new;
 }
 
 pub fn loadCsv(seriez: *Seriez, file_path: []const u8) !void {
@@ -289,7 +481,7 @@ pub fn recompute(seriez: *Seriez, history: *History) !void {
 
 /// Create a new Data object that can be attached to a history node.
 /// Requires the root node to already have data loaded.
-/// Initialized with data in the root node.
+/// Initialised with data in the root node.
 pub fn createDataFromRoot(seriez: *Seriez) !*Data {
     const root = seriez.history_root;
     try testIsValidRootNode(root);
@@ -315,4 +507,9 @@ fn testIsValidRootNode(root: *History) StateError!void {
     const data = root.snapshot orelse return error_invalid;
     if (data.stale) return error_invalid;
     if (data.type != .series) return error_invalid;
+}
+
+inline fn increment_ptr(comptime T: type, ptr: [*]T, value: isize) [*]T {
+    const abs_value = @abs(value);
+    return if (value >= 0) ptr + abs_value else ptr - abs_value;
 }
