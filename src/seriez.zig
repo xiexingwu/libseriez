@@ -278,9 +278,6 @@ fn applyStencil(seriez: *Seriez, stencil: Action.Stencil) !std.ArrayList(f64) {
     @memset(y_new.items, 0);
     for (0..len_items) |i_new| {
         std.debug.assert(y_new.items[i_new] == 0);
-        std.debug.print("{}:\n", .{i_new});
-        // std.debug.print("\t {} {} {}\n", .{ y_pad.items[i_new], y_pad.items[i_new + 1], y_pad.items[i_new + 2] });
-        // std.debug.print("\t {} {} {}\n", .{ weights[0], weights[1], weights[2] });
         for (0..len_weights) |i_weight| {
             var i_pad: usize = i_new + i_weight;
             switch (stencil.position) {
@@ -292,15 +289,10 @@ fn applyStencil(seriez: *Seriez, stencil: Action.Stencil) !std.ArrayList(f64) {
                 },
                 .head => {},
             }
-            std.debug.print("\t p{} + w{} => n{}\n", .{ i_pad, i_weight, i_new });
             y_new.items[i_new] += y_pad.items[i_pad] * weights[i_weight];
         }
     }
 
-    // DEBUG
-    for (y_new.items, 0..) |item, i| {
-        std.debug.print("{}: {}\n", .{ i, item });
-    }
     return y_new;
 }
 
