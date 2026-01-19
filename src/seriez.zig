@@ -207,7 +207,7 @@ fn applyStencil(seriez: *Seriez, stencil: Action.Stencil) !std.ArrayList(f64) {
             };
 
             // Init ghost ptr to start location, fill half, move ptr if needed, then fill other half
-            var ptr: [*]f64 = (&y_pad.items[0])[0..1];
+            var ptr = y_pad.items.ptr;
             if (stencil.position == .tail) ptr += len_items;
             @memset(ptr[0 .. len_weights / 2], fill_value);
             if (stencil.position == .centre) ptr += len_items;
@@ -225,8 +225,8 @@ fn applyStencil(seriez: *Seriez, stencil: Action.Stencil) !std.ArrayList(f64) {
             // Init ghost & y pointers to each side of boundary y element, respectively.
             // Then set their travel directions
             var g_ptr: [*]f64, var y_ptr: [*]f64 = .{
-                (&y_pad.items[len_weights / 2 - 1])[0..1],
-                (&y_pad.items[len_weights / 2 + 1])[0..1],
+                y_pad.items[len_weights / 2 - 1 ..].ptr,
+                y_pad.items[len_weights / 2 + 1 ..].ptr,
             };
             var g_dir: i2 = -1;
             var y_dir: i2 = 1;
@@ -245,8 +245,8 @@ fn applyStencil(seriez: *Seriez, stencil: Action.Stencil) !std.ArrayList(f64) {
             var i: usize = 0;
             while (i < len_weights / 2) : ({
                 i += 1;
-                g_ptr = increment_ptr(f64, g_ptr, g_dir);
-                y_ptr = increment_ptr(f64, y_ptr, y_dir);
+                g_ptr = ptrAddSigned(f64, g_ptr, g_dir);
+                y_ptr = ptrAddSigned(f64, y_ptr, y_dir);
             }) {
                 g_ptr[0] = fill_sign * y_ptr[0];
             }
@@ -260,8 +260,8 @@ fn applyStencil(seriez: *Seriez, stencil: Action.Stencil) !std.ArrayList(f64) {
             }
             while (i < len_weights) : ({
                 i += 1;
-                g_ptr = increment_ptr(f64, g_ptr, g_dir);
-                y_ptr = increment_ptr(f64, y_ptr, y_dir);
+                g_ptr = ptrAddSigned(f64, g_ptr, g_dir);
+                y_ptr = ptrAddSigned(f64, y_ptr, y_dir);
             }) {
                 g_ptr[0] = fill_sign * y_ptr[0];
             }
@@ -475,7 +475,8 @@ fn testIsValidRootNode(root: *History) StateError!void {
     if (data.type != .series) return error_invalid;
 }
 
-inline fn increment_ptr(comptime T: type, ptr: [*]T, value: isize) [*]T {
+/// Moves pointer by a signed integer.
+inline fn ptrAddSigned(comptime T: type, ptr: [*]T, value: isize) [*]T {
     const abs_value = @abs(value);
     return if (value >= 0) ptr + abs_value else ptr - abs_value;
 }
