@@ -10,7 +10,7 @@ arena: std.mem.Allocator,
 io: std.Io,
 
 /// The root node of the History tree
-history_root: *History,
+history_roots: []History,
 /// The active node in the History tree
 history_live: *History,
 /// Slice of History nodes marked by the user
@@ -52,17 +52,18 @@ pub fn init(
 
     self.io = io;
 
-    self.history_root = self.arena.create(History) catch |err| {
+    self.history_roots = self.arena.alloc(History, 1) catch |err| {
         std.debug.print("Out of Memory trying to initialise History.", .{});
         return err;
     };
-    self.history_root.* = .{
+    const root = &self.history_roots[0];
+    root.* = .{
         .parent = null,
         .children = null,
         .action = .none,
         .snapshot = null,
     };
-    self.history_live = self.history_root;
+    self.history_live = root;
 }
 
 pub fn deinit(self: *Seriez, opts: struct {
@@ -119,12 +120,6 @@ pub const Action = union(ActionTag) {
     pub const Error = error{
         InvalidParameter,
     };
-
-    pub fn applyToData(action: Action, data: *Data) void {
-        _ = action;
-        _ = data;
-        return;
-    }
 };
 
 const History = struct {
@@ -414,7 +409,7 @@ pub fn dumpCsvActive(seriez: *Seriez, file_path: []const u8) !void {
 /// Use a binary writing method if floating-point precision is important.
 pub fn dumpCsv(seriez: *Seriez, history: *History, file_path: []const u8) !void {
     if (history.snapshot == null or history.snapshot.?.stale)
-        try seriez.recompute(history);
+        try seriez.recomputeNode(history);
     const data = history.snapshot.?;
     var write_buf: [1024]u8 = undefined;
     var file = try std.Io.Dir.cwd().createFile(
@@ -444,49 +439,28 @@ pub fn dumpCsv(seriez: *Seriez, history: *History, file_path: []const u8) !void 
 }
 
 /// Recompute the data for the selected history node.
-pub fn recompute(seriez: *Seriez, history: *History) !void {
+pub fn recomputeNode(seriez: *Seriez, history: *History) !void {
     // Construct a slice containing all ancestors of the node
     var ancestors_buf: [1024]*History = undefined;
     var ancestors: std.ArrayList(*History) = .initBuffer(&ancestors_buf);
 
+    // Walk the tree until we hit a parent node
     var history_ptr = history;
     while (history_ptr.parent) |parent| : (history_ptr = parent) {
         ancestors.appendBounded(parent) catch return ComputeError.HistoryTooLong;
     }
+    // Check that we actually found a parent node
     {
         const root = ancestors.items[ancestors.items.len];
-        if (root != seriez.history_root) return StateError.OrphanedNode;
+        _ = findScalarByPtr(History, seriez.history_roots, root) orelse
+            return StateError.OrphanedNode;
+
         try testIsValidRootNode(root);
     }
 
-    // Start from the root node (end of slice) and iteratively apply actions
-    if (history.snapshot == null) {
-        history.snapshot = try seriez.createDataFromRoot();
-    }
-    const data = history.snapshot.?;
-    for (0..ancestors.items.len) |i| {
-        const ancestor = ancestors.items[ancestors.items.len - i];
-        ancestor.action.applyToData(data);
-    }
-    data.stale = false;
-}
-
-/// Create a new Data object that can be attached to a history node.
-/// Requires the root node to already have data loaded.
-/// Initialised with data in the root node.
-pub fn createDataFromRoot(seriez: *Seriez) !*Data {
-    const root = seriez.history_root;
-    try testIsValidRootNode(root);
-    const data_root = root.snapshot.?;
-
-    const data_new = try seriez.arena.create(Data);
-    data_new.* = .{
-        .x = if (data_root.x) |x| try x.clone(seriez.arena) else null,
-        .y = try data_root.y.clone(seriez.arena),
-        .type = data_root.type,
-    };
-
-    return data_new;
+    // Start from the root node (end of slice) and iteratively applyTransform
+    // TODO: pretty inefficient since we have to arena alloc/dealloc an array each time we transform.
+    unreachable;
 }
 
 /// Asserts the node is a valid root node.
@@ -504,4 +478,14 @@ fn testIsValidRootNode(root: *History) StateError!void {
 inline fn increment_ptr(comptime T: type, ptr: [*]T, value: isize) [*]T {
     const abs_value = @abs(value);
     return if (value >= 0) ptr + abs_value else ptr - abs_value;
+}
+
+fn findScalarByPtr(comptime T: type, slice: []const T, val_ptr: *T) ?usize {
+    const ptr_val = val_ptr[0..1];
+    const ptr_slice = slice.ptr;
+
+    if (@intFromPtr(ptr_val) < @intFromPtr(ptr_slice)) return null;
+    const loc = ptr_val - ptr_slice;
+    if (loc >= slice.len) return null;
+    return loc;
 }
