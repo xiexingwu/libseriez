@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     try seriez.loadCsv(args[1]);
     try seriez.dumpCsvActive("out/out.csv");
     const action = try seriez.commonAction(.moving_avg, 3);
-    try seriez.applyTransform(action);
+    _ = try seriez.applyActionLive(action);
     try seriez.dumpCsvActive("out/out2.csv");
 
     try stdout_writer.flush(); // Don't forget to flush!

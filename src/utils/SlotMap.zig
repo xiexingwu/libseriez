@@ -44,11 +44,11 @@ pub fn SlotMap(comptime T: type) type {
 
         /// Attempt to insert a value and return the key for later retrieval.
         pub fn insertBounded(slot_map: *Self, value: T) !Key {
-            const free_head = slot_map.free_head orelse return error{OutOfMemory};
+            const free_head = slot_map.free_head orelse return error.OutOfMemory;
 
-            const slots = slot_map.slots;
+            const slots = &slot_map.slots;
 
-            const slot: *Slot = undefined;
+            var slot: *Slot = undefined;
             if (free_head >= slots.items.len) {
                 slot = try slots.addOneBounded();
                 // If this activates a previously invalidated slot,
@@ -62,7 +62,7 @@ pub fn SlotMap(comptime T: type) type {
                 {
                     std.debug.assert(slot.generation % 2 == 0);
                     std.debug.assert(slot.content == .next_free);
-                    std.debug.assert(slots.items[slot.content.next_free] % 2 == 0);
+                    std.debug.assert(slots.items[slot.content.next_free.?].generation % 2 == 0);
                 }
                 slot_map.free_head = slot.content.next_free;
             }
@@ -96,7 +96,7 @@ pub fn SlotMap(comptime T: type) type {
         pub fn get(slot_map: Self, key: Key) ?*T {
             // Check if the slot is currently invalidated
             if (key.index >= slot_map.slots.items.len) return null;
-            const slot = slot_map.slots.items[key.index];
+            const slot = &slot_map.slots.items[key.index];
 
             // Check generation
             if (slot.generation != key.generation) return null;
