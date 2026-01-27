@@ -223,3 +223,69 @@ fn applyStencilRaw(
 
     return y_new;
 }
+
+test applyActionRaw {
+    const alloc = std.testing.allocator;
+    var test_array = [_]f64{ 3, 5, 7, 9, 11 };
+    var weights = [_]f64{ 0.333, 0.333, 0.333 };
+    const expected = struct {
+        const mov_avg = struct {
+            const centre_zero = [_]f64{ 2.67, 5, 7, 9, 6.67 };
+        };
+    };
+
+    // Setup ArrayLists
+    var y_in = std.ArrayList(f64).initBuffer(&test_array);
+    y_in.items.len = test_array.len;
+
+    var test_array_out: @TypeOf(test_array) = undefined;
+    var y_out = std.ArrayList(f64).initBuffer(&test_array_out);
+
+    // 1. moving avg with 0 boundaries
+    y_out = try applyActionRaw(alloc, y_in, y_out, .{ .stencil = .{
+        .position = .centre,
+        .boundary = .zero,
+        .weights = &weights,
+    } });
+    const tolerance = 0.01;
+    try expectApproxEqualRelSlices(
+        f64,
+        &expected.mov_avg.centre_zero,
+        y_out.items,
+        tolerance,
+    );
+
+    // 1.b. expect error if y_out is given and not empty
+    try std.testing.expectError(
+        ComputeError.BufferNotEmpty,
+        applyActionRaw(alloc, y_in, y_out, .{ .stencil = .{
+            .position = .centre,
+            .boundary = .zero,
+            .weights = &weights,
+        } }),
+    );
+
+    // 1.c. expect error if y_out is empty but capacity is larger than necessary.
+    var y_large: std.ArrayList(f64) = try .initCapacity(alloc, test_array.len + 1);
+    defer y_large.deinit(alloc);
+    try std.testing.expectError(
+        ComputeError.BufferSizeMismatch,
+        applyActionRaw(alloc, y_in, y_large, .{ .stencil = .{
+            .position = .centre,
+            .boundary = .zero,
+            .weights = &weights,
+        } }),
+    );
+}
+
+fn expectApproxEqualRelSlices(
+    comptime T: type,
+    expected: []const T,
+    actual: []const T,
+    tolerance: anytype,
+) !void {
+    if (expected.len != actual.len) return error.TestExpectedEqual;
+    for (expected, actual) |e, a| {
+        try std.testing.expectApproxEqRel(e, a, tolerance);
+    }
+}
