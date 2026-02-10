@@ -4,22 +4,15 @@ const NodeKey = @import("./History.zig").NodeKey;
 const Action = @import("./Action.zig").Action;
 
 /// The key to the parent node. Root nodes have null parent.
-parent: ?NodeKey,
+parent: ?NodeKey = null,
 /// Slice of keys to children nodes.
-children: std.ArrayList(NodeKey),
+children: std.ArrayList(NodeKey) = .empty,
 /// Slice of keys to nodes that reference the current node in a binary operator.
-arg_partners: std.ArrayList(NodeKey),
-action: Action,
-data: ?Data,
+arg_partners: std.ArrayList(NodeKey) = .empty,
+action: Action = .none,
+data: ?Data = null,
 
-pub const empty: HistoryNode = .{
-    .parent = null,
-    .children = std.ArrayList(NodeKey).empty,
-    .arg_partners = std.ArrayList(NodeKey).empty,
-    .action = .none,
-    .data = null,
-};
-
+pub const empty: HistoryNode = .{};
 pub const HistoryNode = @This();
 
 pub const Data = struct {

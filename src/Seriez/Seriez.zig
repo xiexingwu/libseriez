@@ -21,6 +21,8 @@ const IoError = error{
     /// Cannot input onto a non-root node.
     NotRootNode,
     ExistingData,
+    MessyTempFiles,
+    FileNameTooLong,
 };
 
 const CsvError = error{
@@ -48,7 +50,7 @@ pub fn init(
     io: std.Io,
     allocator: std.mem.Allocator,
 ) !void {
-    seriez.arena_allocator = std.heap.ArenaAllocator.init(allocator);
+    seriez.arena_allocator = .init(allocator);
     seriez.arena = seriez.arena_allocator.allocator();
 
     seriez.io = io;
@@ -138,9 +140,8 @@ pub fn loadCsv(seriez: *Seriez, file_path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(seriez.io, file_path, .{ .mode = .read_only });
     defer file.close(seriez.io);
 
-    // TODO: this doesn't need to be a buffered reader. Can stream directly to a writer
-    var io_buf: [1024]u8 = undefined;
-    var file_reader = file.reader(seriez.io, &io_buf);
+    var read_buf: [1024]u8 = undefined;
+    var file_reader = file.reader(seriez.io, &read_buf);
     const reader = &file_reader.interface;
 
     // Peek first line to count columns
@@ -236,9 +237,9 @@ pub fn dumpCsv(seriez: *Seriez, key: NodeKey, file_path: []const u8) !void {
             try writer.print(fmt ++ ",", .{x});
         }
         try writer.print(fmt ++ "\n", .{y});
-
-        try writer.flush();
     }
+
+    try writer.flush();
 }
 
 /// Recompute the data for the selected history node.
@@ -335,21 +336,56 @@ fn testIsValidRootNode(root: *HistoryNode) StateError!void {
     if (data.type != .series) return error_invalid;
 }
 
-/// Load History file
-/// Text schema:
-/// Line 1: N (number of nodes)
-/// Line 2 - N+1: Each line describes a node
-///     <parent_index>,<action_enum>
-/// Line N+2 - 2N+1: Each line describes the action payload
-///     case load:
-///         empty line
-///     case stencil:
-///         <boundary_enum>,<position_enum>,[weights_csv]
-///     case binary (constant):
-///         <operation_enum>,float
-///     case binary (node):
-///         <operation_enum>,uint
 pub fn loadHistory(seriez: *Seriez, file_path: []const u8) !void {
-    _ = seriez;
-    _ = file_path;
+    try seriez.history.loadHistory(file_path);
+}
+
+pub fn dumpHistory(seriez: *Seriez, file_path: []const u8) !void {
+    try seriez.history.dumpHistory(file_path, .{
+        .truncate = true,
+        .exclusive = true,
+    });
+}
+
+/// Force overwrite an existing file.
+/// This operation tries to be atomic by writing to a tmp file
+/// and only deleting the existing file if the new write succeeds.
+pub fn dumpHistoryForce(seriez: *Seriez, file_path: []const u8) !void {
+    const io = seriez.io;
+    const cwd = std.Io.Dir.cwd();
+
+    // Add .tmp to file name up to a limit
+    var name_buf: [128]u8 = undefined;
+    var name_writer: std.Io.Writer = .fixed(&name_buf);
+    name_writer.writeAll(file_path) catch |err| switch (err) {
+        error.WriteFailed => return IoError.FileNameTooLong,
+    };
+    const max_tmps = 5;
+    var i: u8 = 0;
+    while (true) : ({
+        name_writer.writeAll(".tmp") catch |err| switch (err) {
+            error.WriteFailed => return IoError.FileNameTooLong,
+        };
+        i += 1;
+    }) {
+        if (i >= max_tmps) return IoError.MessyTempFiles;
+        _ = cwd.statFile(io, name_writer.buffered(), .{}) catch |err| switch (err) {
+            error.FileNotFound => break,
+            else => return err,
+        };
+    }
+
+    const tmp_path = name_writer.buffered();
+
+    // create and write to the tmp file.
+    try seriez.history.dumpHistory(tmp_path, .{
+        .truncate = true,
+        .exclusive = true,
+    });
+
+    // Rename tmp file to overwrite, deleting tmp if the process fails.
+    cwd.rename(tmp_path, cwd, file_path, io) catch |err| {
+        _ = cwd.statFile(io, tmp_path, .{}) catch return err;
+        try cwd.deleteFile(io, tmp_path);
+    };
 }

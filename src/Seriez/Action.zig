@@ -10,7 +10,7 @@ pub const Action = union(ActionTag) {
     stencil: Stencil,
 };
 
-const ActionTag = enum {
+pub const ActionTag = enum {
     none,
     load,
     stencil,
@@ -21,7 +21,7 @@ pub const Stencil = struct {
     weights: []f64,
     boundary: Boundary,
     position: Position,
-    const Boundary = enum {
+    pub const Boundary = enum {
         /// If a non-zero weight is outside the time series, the stencil output is nan.
         nan,
         /// If a non-zero weight is outside the time series, the ghost value is considered 0.
@@ -33,7 +33,7 @@ pub const Stencil = struct {
         /// If a non-zero weight is outside the time series, the ghost values are x_{-i} = - x_{i}.
         rotate,
     };
-    const Position = enum {
+    pub const Position = enum {
         /// The processed node is centred on the stencil.
         centre,
         /// The processed node is on the head-end (lower index) of the stencil.

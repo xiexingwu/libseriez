@@ -2,7 +2,6 @@ const std = @import("std");
 const Seriez = @import("seriez").Seriez;
 const Io = std.Io;
 
-
 pub fn main(init: std.process.Init) !void {
     // This is appropriate for anything that lives as long as the process.
     const arena: std.mem.Allocator = init.arena.allocator();
@@ -31,7 +30,16 @@ pub fn main(init: std.process.Init) !void {
     try seriez.dumpCsvActive("out/out.csv");
     const action = try seriez.commonAction(.moving_avg, 3);
     _ = try seriez.applyActionLive(action);
-    try seriez.dumpCsvActive("out/out2.csv");
+    try seriez.dumpCsvActive("out/out3.csv");
+
+    const hist_path = "out/hist.seriez";
+    seriez.dumpHistory(hist_path) catch |err| switch (err) {
+        std.Io.File.OpenError.PathAlreadyExists => {
+            std.debug.print("Already exists. Try forced dump.\n", .{});
+            try seriez.dumpHistoryForce(hist_path);
+        },
+        else => return err,
+    };
 
     try stdout_writer.flush(); // Don't forget to flush!
 }

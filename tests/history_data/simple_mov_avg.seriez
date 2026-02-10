@@ -1,6 +1,5 @@
-2
-,load
-,stencil
----
+2,0
+0,load
+0,stencil
 
 flat,centre,[0.333,0.333,0.333]

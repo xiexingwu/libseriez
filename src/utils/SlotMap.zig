@@ -83,7 +83,7 @@ pub fn SlotMap(comptime T: type) type {
             const value_ptr = slot_map.get(key) orelse return null;
 
             // Since we succesully got the value, we can now free up the slot
-            const slot = slot_map.slots.items[key.index];
+            const slot = &slot_map.slots.items[key.index];
             slot.generation +%= 1;
             slot.content = .{ .next_free = slot_map.free_head };
             slot_map.free_head = key.index;
@@ -123,21 +123,29 @@ pub fn SlotMap(comptime T: type) type {
                 end: usize,
                 items: []Slot,
 
-                pub fn next(iter: *@This()) ?*F {
+                pub fn next(iter: *@This()) ?F {
                     while (iter.index < iter.end) : (iter.index += 1) {
-                        const slot = iter.items.items[iter.index];
+                        const slot = iter.items[iter.index];
                         if (slot.generation % 2 == 0) continue;
 
                         switch (F) {
-                            Key => return .{
-                                .index = iter.index,
-                                .generation = slot.generation,
+                            Key => {
+                                const index = iter.index;
+                                iter.index += 1;
+                                return .{
+                                    .index = index,
+                                    .generation = slot.generation,
+                                };
                             },
-                            @TypeOf(Slot.content) => return &slot.content.data,
+                            // @TypeOf(Slot.content) => return slot.content.data,
                             else => unreachable,
                         }
                     }
                     return null;
+                }
+
+                pub fn reset(iter: *@This()) void {
+                    iter.index = 0;
                 }
             };
         }
