@@ -29,9 +29,19 @@ pub fn SlotMap(comptime T: type) type {
         };
 
         /// Initialises the underlying memory to have capacity equal to exactly num elements.
+        /// Initializes generation & next_free to make it easier to work with.
         pub fn initCapacity(allocator: std.mem.Allocator, num: usize) !Self {
+            var slots = try std.ArrayList(Slot).initCapacity(allocator, num);
+            slots.expandToCapacity();
+            for (slots.items, 1..) |*slot, next_free| {
+                slot.generation = 0;
+                slot.content = .{
+                    .next_free = if (next_free == slots.items.len) null else next_free,
+                };
+            }
+
             return .{
-                .slots = try std.ArrayList(Slot).initCapacity(allocator, num),
+                .slots = slots,
                 .free_head = 0,
                 .size = 0,
             };
@@ -46,26 +56,17 @@ pub fn SlotMap(comptime T: type) type {
         pub fn insertBounded(slot_map: *Self, value: T) !Key {
             const free_head = slot_map.free_head orelse return error.OutOfMemory;
 
-            const slots = &slot_map.slots;
-
-            var slot: *Slot = undefined;
-            if (free_head >= slots.items.len) {
-                slot = try slots.addOneBounded();
-                // If this activates a previously invalidated slot,
-                // ensure the generation is even to reflect it is free.
-                slot.generation +%= slot.generation % 2;
-                // set free_head
-                slot_map.free_head = if (free_head == slots.capacity) null else free_head + 1;
-            } else {
-                slot = &slots.items[free_head];
-                // Assert this free slot is free, and that it points to a free slot
-                {
-                    std.debug.assert(slot.generation % 2 == 0);
-                    std.debug.assert(slot.content == .next_free);
-                    std.debug.assert(slots.items[slot.content.next_free.?].generation % 2 == 0);
+            // Get a ptr to the slot, and assert:
+            //  this free slot is actulaly free, and
+            var slot = &slot_map.slots.items[free_head];
+            {
+                std.debug.assert(slot.generation % 2 == 0);
+                std.debug.assert(slot.content == .next_free);
+                if (slot.content.next_free) |next_free| {
+                    std.debug.assert(slot_map.slots.items[next_free].generation % 2 == 0);
                 }
-                slot_map.free_head = slot.content.next_free;
             }
+            slot_map.free_head = slot.content.next_free;
 
             slot.content = .{ .data = value };
             slot.generation +%= 1;
@@ -81,15 +82,16 @@ pub fn SlotMap(comptime T: type) type {
         /// key was not previously removed.
         pub fn remove(slot_map: *Self, key: Key) ?T {
             const value_ptr = slot_map.get(key) orelse return null;
+            const value = value_ptr.*;
 
-            // Since we succesully got the value, we can now free up the slot
+            // Since we now own the value, we can now properly free up the slot
             const slot = &slot_map.slots.items[key.index];
             slot.generation +%= 1;
             slot.content = .{ .next_free = slot_map.free_head };
             slot_map.free_head = key.index;
             slot_map.size -= 1;
 
-            return value_ptr.*;
+            return value;
         }
 
         /// Returns a reference to the value corresponding to the key if it is valid.
@@ -150,4 +152,43 @@ pub fn SlotMap(comptime T: type) type {
             };
         }
     };
+}
+
+test SlotMap {
+    const allocator = std.testing.allocator;
+    const S = struct { x: usize };
+    const s1: S = .{ .x = 1 };
+    const s2: S = .{ .x = 2 };
+    var map: SlotMap(S) = try .initCapacity(allocator, 2);
+    defer map.deinit(allocator);
+
+    // Basic insert/get
+    const k1 = try map.insertBounded(s1);
+    {
+        const s1_maybe = map.get(k1);
+        try std.testing.expectEqualDeep(s1, s1_maybe.?.*);
+    }
+    const k2 = try map.insertBounded(s2);
+    {
+        const s2_maybe = map.get(k2);
+        try std.testing.expectEqualDeep(s2, s2_maybe.?.*);
+    }
+    try std.testing.expectEqual(map.size, 2);
+
+    // InsertBounded should fail
+    try std.testing.expectError(error.OutOfMemory, map.insertBounded(.{ .x = 3 }));
+
+    // Remove valid key, then remove/get expired key
+    try std.testing.expectEqualDeep(s1, map.remove(k1).?);
+    try std.testing.expect(map.remove(k1) == null);
+    try std.testing.expect(map.get(k1) == null);
+    try std.testing.expectEqual(map.size, 1);
+
+    // Available space should be reusable
+    const s3: S = .{ .x = 3 };
+    const k3 = try map.insertBounded(s3);
+    {
+        const s3_maybe = map.get(k3);
+        try std.testing.expectEqualDeep(s3, s3_maybe.?.*);
+    }
 }

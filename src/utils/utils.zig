@@ -38,3 +38,7 @@ pub fn enumFromString(comptime T: type, string: []u8) !T {
         return error.InvalidEnumName;
     }
 }
+
+test {
+    _ = SlotMap;
+}
