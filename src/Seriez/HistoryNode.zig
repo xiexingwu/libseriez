@@ -31,3 +31,12 @@ pub const Data = struct {
         histogram,
     };
 };
+
+pub fn deinit(node: *HistoryNode, allocator: std.mem.Allocator) void {
+    node.children.deinit(allocator);
+    node.arg_partners.deinit(allocator);
+    if (node.data) |*data| {
+        if (data.x) |*x| x.deinit(allocator);
+        data.y.deinit(allocator);
+    }
+}

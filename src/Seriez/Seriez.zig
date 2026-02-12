@@ -5,10 +5,11 @@
 //!     state.init(...);
 const std = @import("std");
 const utils = @import("utils");
+const log = utils.log;
 const History = @import("./History.zig");
 const HistoryNode = @import("./HistoryNode.zig");
 const act = @import("./Action.zig");
-const NodeKey = History.NodeKey;
+pub const NodeKey = History.NodeKey;
 const Data = HistoryNode.Data;
 
 arena_allocator: std.heap.ArenaAllocator,
@@ -31,12 +32,6 @@ const CsvError = error{
 };
 
 const StateError = error{
-    /// Criteria for a valid root node:
-    ///     1. Does not have a parent.
-    ///     2. Has a non-stale time-series.
-    RootNodeInvalid,
-    /// Node isn't the root node, but has no parent.
-    OrphanedNode,
     NodeNotFound,
     InvalidNode,
 };
@@ -49,6 +44,10 @@ pub fn init(
     seriez: *Seriez,
     io: std.Io,
     allocator: std.mem.Allocator,
+    opts: struct {
+        log_prefix: []const u8 = "out/",
+        log_file: []const u8 = "seriez.log",
+    },
 ) !void {
     seriez.arena_allocator = .init(allocator);
     seriez.arena = seriez.arena_allocator.allocator();
@@ -57,9 +56,14 @@ pub fn init(
 
     // Allocate memory for history nodes throughout app lifetime
     try seriez.history.init(seriez);
+
+    try log.init(io, .{
+        .prefix = opts.log_prefix,
+        .sub_path = opts.log_file,
+    });
 }
 
-pub fn deinit(self: *Seriez, opts: struct {
+pub fn deinit(seriez: *Seriez, opts: struct {
     write_history: bool = false,
 }) void {
     if (opts.write_history) {
@@ -67,10 +71,13 @@ pub fn deinit(self: *Seriez, opts: struct {
     }
 
     // Everything that used the arena gets freed
-    _ = self.arena_allocator.reset(.free_all);
-    self.arena_allocator.deinit();
+    _ = seriez.arena_allocator.reset(.free_all);
+    seriez.arena_allocator.deinit();
+
+    log.deinit(seriez.io);
 }
 
+/// Convenience function to generate common actions
 pub fn commonAction(seriez: *Seriez, common: enum { moving_avg }, parameter: u8) !act.Action {
     switch (common) {
         .moving_avg => {
@@ -88,34 +95,31 @@ pub fn commonAction(seriez: *Seriez, common: enum { moving_avg }, parameter: u8)
     }
 }
 
-/// Applies `action` on top of the currently active/live node.
-pub fn applyActionLive(seriez: *Seriez, action: act.Action) !NodeKey {
-    const key = try applyAction(seriez, seriez.history.live, action);
-    return key;
+/// Applies `action` on top of the currently active/live node to generate a new node.
+/// Only computes if the active node has fresh data.
+pub fn applyActionActive(seriez: *Seriez, action: act.Action) !NodeKey {
+    const new = try applyAction(seriez, seriez.history.live, action);
+    return new;
 }
 
-/// Applies `action` on top of the node with `key`.
+/// Applies `action` to the `parent` node generate a new node.
+/// Only computes if `parent` has fresh data.
 /// Most user-facing applications should only need to use `applyActionLive`.
-pub fn applyAction(seriez: *Seriez, key: NodeKey, action: act.Action) !NodeKey {
-    const node = seriez.history.all.get(key) orelse return StateError.NodeNotFound;
-    const data = node.data orelse return StateError.InvalidNode;
+pub fn applyAction(seriez: *Seriez, parent: NodeKey, action: act.Action) !NodeKey {
+    const node = seriez.history.all.get(parent) orelse return StateError.NodeNotFound;
 
-    const y_new = try act.applyActionRaw(seriez.arena, data.y, null, action);
+    const data: ?Data = if (node.data) |data| blk: {
+        const y_new = try act.applyActionRaw(seriez.arena, data.y, null, action);
 
-    const data_new: Data = .{
-        .x = null,
-        .y = y_new,
-        .type = .series,
-        .stale = false,
-    };
+        break :blk .{
+            .x = null,
+            .y = y_new,
+            .type = .series,
+            .stale = false,
+        };
+    } else null;
 
-    const node_new: HistoryNode = .{
-        .parent = key,
-        .children = .empty,
-        .arg_partners = .empty,
-        .action = action,
-        .data = data_new,
-    };
+    const node_new: HistoryNode = .{ .parent = parent, .action = action, .data = data };
 
     // Get key to new node, set as child of current and active node in tree
     const key_new = try seriez.history.all.insertBounded(node_new);
@@ -125,24 +129,40 @@ pub fn applyAction(seriez: *Seriez, key: NodeKey, action: act.Action) !NodeKey {
     return key_new;
 }
 
-pub fn loadCsv(seriez: *Seriez, file_path: []const u8) !void {
-    const root = seriez.history.all.get(seriez.history.live).?;
-    // Can only load csv to root node with no existing data
-    if (root.parent != null) {
-        std.debug.print("Tried to load data on non-parent node.\n", .{});
-        return IoError.NotRootNode;
-    }
-    if (root.data != null) {
-        std.debug.print("Tried to loadCsv on node with existing data.\n", .{});
-        return IoError.ExistingData;
-    }
+/// loadCsvFile onto the active node
+pub fn loadCsvFileActive(seriez: *Seriez, file_path: []const u8) !void {
+    try seriez.loadCsvFile(seriez.history.live, file_path);
+}
 
+/// loadCsv from file_path contents
+pub fn loadCsvFile(seriez: *Seriez, key: NodeKey, file_path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(seriez.io, file_path, .{ .mode = .read_only });
     defer file.close(seriez.io);
 
     var read_buf: [1024]u8 = undefined;
     var file_reader = file.reader(seriez.io, &read_buf);
-    const reader = &file_reader.interface;
+
+    try seriez.loadCsv(key, &file_reader.interface);
+}
+
+/// loadCsv onto thea active node
+pub fn loadCsvActive(seriez: *Seriez, reader: *std.Io.Reader) !void {
+    try seriez.loadCsv(seriez.history.live, reader);
+}
+
+/// Loads csv data from the reader contents onto an empty root node
+pub fn loadCsv(seriez: *Seriez, root: NodeKey, reader: *std.Io.Reader) !void {
+    const node = seriez.history.all.get(root) orelse return StateError.NodeNotFound;
+    // Can only load csv to root node with no existing data
+    if (utils.findStruct(NodeKey, seriez.history.roots.items, root) == null) {
+        log.err("Tried to load data on non-root node.\n", .{});
+        return IoError.NotRootNode;
+    }
+    std.debug.assert(node.parent == null);
+    if (node.data != null) {
+        log.err("Tried to loadCsv on node with existing data.\n", .{});
+        return IoError.ExistingData;
+    }
 
     // Peek first line to count columns
     const columns = blk: {
@@ -151,13 +171,12 @@ pub fn loadCsv(seriez: *Seriez, file_path: []const u8) !void {
     };
 
     if (columns > 2) {
-        std.debug.print("Can only parse CSV files with 2 or fewer columns.\n", .{});
+        log.err("Can only parse CSV files with 2 or fewer columns.\n", .{});
         return CsvError.TooManyColumns;
     }
 
-    // Alloc memory and start reading csv
-    const ArrayListf64 = std.ArrayList(f64);
-    const arrays = try seriez.arena.alloc(ArrayListf64, columns);
+    // Alloc arrays for each column and start reading csv
+    const arrays = try seriez.arena.alloc(std.ArrayList(f64), columns);
     for (arrays) |*array| {
         array.* = try .initCapacity(seriez.arena, 1024);
     }
@@ -187,34 +206,25 @@ pub fn loadCsv(seriez: *Seriez, file_path: []const u8) !void {
         }
     }
 
+    // Once we finish reading we can tighten up the memory allocation
     for (arrays) |*array| {
         array.shrinkAndFree(seriez.arena, array.items.len);
     }
 
+    // Attach the data to the node, triggering updates downstream
     const data: Data = .{
         .x = if (columns == 1) null else arrays[0],
         .y = if (columns == 1) arrays[0] else arrays[1],
         .type = .series,
         .stale = false,
     };
-    root.action = .load;
-    root.data = data;
+    node.action = .load;
+    node.data = data;
 }
 
-/// Write the data in the active node to a csv file, clobbering any existing files.
-pub fn dumpCsvActive(seriez: *Seriez, file_path: []const u8) !void {
-    try dumpCsv(seriez, seriez.history.live, file_path);
-}
-
-/// Write the data in a node to a csv file, clobbering any existing files.
-/// The data is recomputed if necessary.
-/// Zig (0.16.0) only allows comptime fmt strings, so the precision is at the discretion of this implementation.
-/// Use a binary writing method if floating-point precision is important.
-pub fn dumpCsv(seriez: *Seriez, key: NodeKey, file_path: []const u8) !void {
-    const node = seriez.history.all.get(key) orelse return StateError.NodeNotFound;
-    var data = node.data orelse try seriez.recomputeNode(key);
-    if (data.stale) data = try seriez.recomputeNode(key);
-
+/// dumpCsvFile for node `key`.
+/// Clobbers existing files.
+pub fn dumpCsvFile(seriez: *Seriez, key: NodeKey, file_path: []const u8) !void {
     var write_buf: [1024]u8 = undefined;
     var file = try std.Io.Dir.cwd().createFile(
         seriez.io,
@@ -226,7 +236,27 @@ pub fn dumpCsv(seriez: *Seriez, key: NodeKey, file_path: []const u8) !void {
     defer file.close(seriez.io);
 
     var file_writer = file.writer(seriez.io, &write_buf);
-    const writer = &file_writer.interface;
+    try dumpCsv(seriez, key, &file_writer.interface);
+}
+
+/// dumpCsvFile for the active node
+pub fn dumpCsvFileActive(seriez: *Seriez, file_path: []const u8) !void {
+    try dumpCsvFile(seriez, seriez.history.live, file_path);
+}
+
+/// dumpCsv for the active node
+pub fn dumpCsvActive(seriez: *Seriez, writer: *std.Io.Writer) !void {
+    try dumpCsv(seriez, seriez.history.live, writer);
+}
+
+/// Write the data in a node to a csv file, clobbering any existing files.
+/// The data is recomputed if necessary.
+/// Zig (0.16.0-dev) only allows comptime fmt strings, so the precision is at the discretion of this implementation.
+/// Use a binary writing method if floating-point precision is important.
+pub fn dumpCsv(seriez: *Seriez, key: NodeKey, writer: *std.Io.Writer) !void {
+    const node = seriez.history.all.get(key) orelse return StateError.NodeNotFound;
+    _ = try seriez.materialiseNode(key);
+    const data = node.data.?;
 
     // Zig 0.16.0 only allows comptime-known format strings.
     // Current discretion is scientific notation with 4 sig-figs
@@ -242,115 +272,75 @@ pub fn dumpCsv(seriez: *Seriez, key: NodeKey, file_path: []const u8) !void {
     try writer.flush();
 }
 
-/// Recompute the data for the selected history node.
-pub fn recomputeNode(seriez: *Seriez, key: NodeKey) !Data {
-    const node = seriez.history.all.get(key) orelse return StateError.NodeNotFound;
-
-    // Construct a slice containing all ancestors of the node, including itself
-    var ancestors: std.ArrayList(NodeKey) = try .initCapacity(seriez.arena, 64);
-    defer ancestors.deinit(seriez.arena);
-    try ancestors.append(seriez.arena, key);
-
-    // Walk the tree until we hit a root node
-    // TODO: we can theoretically stop when we hit a non-stale node.
-    //      But it's probably worth traversing the rest of the tree anyways
-    //      to assert nothing in between is stale.
-    {
-        var k, var n = .{ key, node };
-        while (n.parent) |k_p| {
-            k, n = .{
-                k_p,
-                seriez.history.all.get(k_p) orelse return StateError.NodeNotFound,
-            };
-            try ancestors.append(seriez.arena, k);
-        }
-        // Check that we actually ended on a root node
-        _ = utils.findStruct(NodeKey, seriez.history.roots.items, k) orelse
-            return StateError.OrphanedNode;
-        try testIsValidRootNode(n);
-    }
-
-    // Allocate 2 temp buffers for all intermediate calculations
-    const k_root = ancestors.items[ancestors.items.len - 1];
-    const root = seriez.history.all.get(k_root).?;
-    var y_data, var y_action = .{
-        try root.data.?.y.clone(seriez.arena),
-        try root.data.?.y.clone(seriez.arena),
-    };
-    defer {
-        y_data.deinit(seriez.arena);
-        y_action.deinit(seriez.arena);
-    }
-
-    // Start from the root node (end of slice) and iteratively apply the next node's action
-    {
-        for (0..ancestors.items.len - 1) |i| {
-            // Get the next node (action node)
-            const i_data = ancestors.items.len - 1 - i;
-            const i_action = i_data - 1;
-            const k_action = ancestors.items[i_action];
-            const n_action = seriez.history.all.get(k_action).?;
-
-            // Empty out the destination buffer and compute
-            y_action.shrinkRetainingCapacity(0);
-            y_action = try act.applyActionRaw(
-                seriez.arena,
-                y_data,
-                y_action,
-                n_action.action,
-            );
-
-            // If the next node is a branch point or tagged node, memoize the data
-            if (n_action.children.items.len > 1 or
-                utils.findStruct(NodeKey, seriez.history.tagged.items, k_action) != null)
-            {
-                n_action.data = .{
-                    .x = null,
-                    .y = try y_action.clone(seriez.arena),
-                    .stale = false,
-                    .type = .series,
-                };
-            }
-
-            y_data, y_action = .{ y_action, y_data };
-        }
-        const data: Data = .{
-            .x = null,
-            .y = y_action,
-            .stale = false,
-            .type = .series,
-        };
-        return data;
-    }
+/// Refresh all nodes downstream of active key. Can be slow/costly if many nodes are affected.
+/// Useful after data loads and rebases.
+pub fn refreshDownstreamActive(seriez: *Seriez) !History.RefreshStats {
+    return try seriez.refreshDownstream(seriez.history.live);
 }
 
-/// Asserts the node is (read "can be") a valid root node.
-/// Doesn't actually assert if it *is* a root node of the app state.
-/// See returned error type for criteria of a valid root node.
-fn testIsValidRootNode(root: *HistoryNode) StateError!void {
-    const error_invalid = StateError.RootNodeInvalid;
-    if (root.parent != null) return error_invalid;
-
-    const data = root.data orelse return error_invalid;
-    if (data.stale) return error_invalid;
-    if (data.type != .series) return error_invalid;
+/// Refresh all nodes downstream of `key`. Can be slow/costly if many nodes are affected.
+/// Useful after data loads and rebases.
+pub fn refreshDownstream(seriez: *Seriez, key: NodeKey) !History.RefreshStats {
+    return try seriez.history.refreshDownstream(key);
 }
 
-pub fn loadHistory(seriez: *Seriez, file_path: []const u8) !void {
-    try seriez.history.loadHistory(file_path);
+/// Materialise active node
+pub fn materialiseNodeActive(seriez: *Seriez) !History.RefreshStats {
+    return try seriez.materialiseNode(seriez.history.live);
 }
 
-pub fn dumpHistory(seriez: *Seriez, file_path: []const u8) !void {
-    try seriez.history.dumpHistory(file_path, .{
-        .truncate = true,
-        .exclusive = true,
-    });
+/// Materialise a node. Can be used to selectivly compute parts of a stale history.
+pub fn materialiseNode(seriez: *Seriez, key: NodeKey) !History.RefreshStats {
+    return try seriez.history.materialiseNode(key);
+}
+
+/// Generates a new root node, sets it as the actve node, and finally returns its key.
+pub fn newRoot(seriez: *Seriez) !NodeKey {
+    const node: HistoryNode = .{};
+    const key = try seriez.history.all.insertBounded(node);
+    try seriez.history.roots.append(seriez.arena, key);
+    seriez.history.live = key;
+    return key;
+}
+
+/// Loads the state in a saved history file. Requires a clean history state.
+pub fn loadHistoryFile(seriez: *Seriez, file_path: []const u8) !void {
+    try seriez.history.loadHistoryFile(file_path);
+}
+
+/// Loads the state in a saved history file. Will delete the current history state.
+pub fn loadHistoryFileForce(seriez: *Seriez, file_path: []const u8) !void {
+    seriez.history.reset();
+    try seriez.history.loadHistoryFile(file_path);
+}
+
+/// Dumps the History into a file
+/// TODO: Should probably refactor into utils or let application handle. Outside of scope for Seriez.
+pub fn dumpHistoryFile(seriez: *Seriez, file_path: []const u8) !void {
+    const file = try std.Io.Dir.cwd().createFile(
+        seriez.io,
+        file_path,
+        .{ .truncate = true, .exclusive = true },
+    );
+    defer file.close(seriez.io);
+
+    var file_buf: [1024]u8 = undefined;
+    var file_writer = file.writer(seriez.io, &file_buf);
+    const writer = &file_writer.interface;
+
+    try seriez.dumpHistory(writer);
+}
+
+/// Dumps the History
+pub fn dumpHistory(seriez: *Seriez, writer: *std.Io.Writer) !void {
+    try seriez.history.dumpHistory(writer);
 }
 
 /// Force overwrite an existing file.
 /// This operation tries to be atomic by writing to a tmp file
 /// and only deleting the existing file if the new write succeeds.
-pub fn dumpHistoryForce(seriez: *Seriez, file_path: []const u8) !void {
+/// TODO: Should probably refactor into utils or let application handle. Outside of scope for Seriez.
+pub fn dumpHistoryFileForce(seriez: *Seriez, file_path: []const u8) !void {
     const io = seriez.io;
     const cwd = std.Io.Dir.cwd();
 
@@ -367,6 +357,7 @@ pub fn dumpHistoryForce(seriez: *Seriez, file_path: []const u8) !void {
             error.WriteFailed => return IoError.FileNameTooLong,
         };
         i += 1;
+        if (i >= 10000) unreachable;
     }) {
         if (i >= max_tmps) return IoError.MessyTempFiles;
         _ = cwd.statFile(io, name_writer.buffered(), .{}) catch |err| switch (err) {
@@ -388,4 +379,71 @@ pub fn dumpHistoryForce(seriez: *Seriez, file_path: []const u8) !void {
         _ = cwd.statFile(io, tmp_path, .{}) catch return err;
         try cwd.deleteFile(io, tmp_path);
     };
+}
+
+/// Set the active node as the `n`th root node.
+pub fn setActiveRoot(seriez: *Seriez, n: usize) !NodeKey {
+    const history = &seriez.history;
+    const roots = history.roots;
+    if (n >= roots.len) return StateError.NodeNotFound;
+    history.live = history.roots[n];
+    return history.live;
+}
+
+/// Set the active node as the `n`th child of the current active node.
+pub fn setActiveChild(seriez: *Seriez, n: usize) !NodeKey {
+    const history = &seriez.history;
+    const node = history.all.get(history.live).?;
+    if (n >= node.children.items.len) return StateError.NodeNotFound;
+    history.live = node.children.items[n];
+    return history.live;
+}
+
+/// Set the active node as the prev/next sibling of the current active node.
+pub fn setActiveSibling(
+    seriez: *Seriez,
+    opts: struct {
+        dir: enum { next, prev } = .next,
+        wrap: bool = true,
+    },
+) !NodeKey {
+    const history = &seriez.history;
+    const node = history.all.get(history.live).?;
+    const siblings = if (node.parent) |parent|
+        history.all.get(parent).?.children.items
+    else
+        history.roots.items;
+
+    const i = utils.findStruct(NodeKey, siblings, history.live);
+
+    // Handle start/end without wrap
+    const is_start = i == 0 and opts.dir == .prev;
+    const is_end = i == siblings.len and opts.dir == .next;
+    if (!opts.wrap and (is_start or is_end)) return history.live;
+
+    const sibling = switch (opts.dir) {
+        .next => siblings[i + i],
+        .prev => siblings[i - 1],
+    };
+
+    history.live = sibling;
+    return history.live;
+}
+
+/// Set the active node as the ancestor of the current active node, skipping `skip` generations.
+/// `skip = 0` is the direct parent.
+/// Errors if a root node gets skipped.
+pub fn setActiveAncestor(seriez: *Seriez, skip: usize) !NodeKey {
+    const history = &seriez.history;
+    var node = history.all.get(history.live).?;
+    var parent = node.parent;
+
+    for (0..skip) |_| {
+        if (parent == null) return StateError.NodeNotFound;
+        node = history.all.get(parent).?;
+        parent = node.parent;
+    }
+
+    history.live = parent;
+    return history.live;
 }

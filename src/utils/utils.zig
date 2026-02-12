@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const SlotMap = @import("./SlotMap.zig").SlotMap;
+pub const log = @import("./log.zig");
 
 /// Moves pointer by a signed integer.
 pub inline fn ptrAddSigned(comptime T: type, ptr: [*]T, value: isize) [*]T {

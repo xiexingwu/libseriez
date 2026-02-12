@@ -29,7 +29,7 @@ pub fn SlotMap(comptime T: type) type {
         };
 
         /// Initialises the underlying memory to have capacity equal to exactly num elements.
-        /// Initializes generation & next_free to make it easier to work with.
+        /// Initialises generation & next_free to make it easier to work with.
         pub fn initCapacity(allocator: std.mem.Allocator, num: usize) !Self {
             var slots = try std.ArrayList(Slot).initCapacity(allocator, num);
             slots.expandToCapacity();

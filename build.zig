@@ -102,6 +102,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "seriez", .module = mod_seriez },
+                    .{ .name = "utils", .module = mod_utils },
                 },
             },
         ),

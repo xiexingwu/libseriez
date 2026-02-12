@@ -23,20 +23,19 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Out of Memory trying to initialise AppState.\n", .{});
         return err;
     };
-    try seriez.init(io, arena);
+    try seriez.init(io, arena, .{});
     defer seriez.deinit(.{});
 
-    try seriez.loadCsv(args[1]);
-    try seriez.dumpCsvActive("out/out.csv");
+    try seriez.loadCsvFileActive(args[1]);
     const action = try seriez.commonAction(.moving_avg, 3);
-    _ = try seriez.applyActionLive(action);
-    try seriez.dumpCsvActive("out/out3.csv");
+    _ = try seriez.applyActionActive(action);
+    try seriez.dumpCsvActive("out/out.csv");
 
     const hist_path = "out/hist.seriez";
-    seriez.dumpHistory(hist_path) catch |err| switch (err) {
+    seriez.dumpHistoryFile(hist_path) catch |err| switch (err) {
         std.Io.File.OpenError.PathAlreadyExists => {
             std.debug.print("Already exists. Try forced dump.\n", .{});
-            try seriez.dumpHistoryForce(hist_path);
+            try seriez.dumpHistoryFileForce(hist_path);
         },
         else => return err,
     };
