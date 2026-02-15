@@ -5,7 +5,7 @@ const testing = std.testing;
 const Seriez = @import("seriez").Seriez;
 
 const allocator = testing.allocator;
-const io = std.testing.io;
+const io = testing.io;
 
 const paths = struct {
     const tests = "tests/";
@@ -32,12 +32,12 @@ test "load history: simple moving average" {
     try seriez.loadHistoryFile(history_path);
     {
         const live_key = seriez.history.live;
-        try std.testing.expect(utils.findStruct(Seriez.NodeKey, seriez.history.roots.items, live_key) != null);
+        try testing.expect(utils.findStruct(Seriez.NodeKey, seriez.history.roots.items, live_key) != null);
         const live_node_maybe = seriez.history.all.get(live_key);
-        try std.testing.expect(live_node_maybe != null);
-        try std.testing.expectEqual(null, live_node_maybe.?.parent);
-        try std.testing.expectEqual(.load, live_node_maybe.?.action);
-        try std.testing.expectEqual(null, live_node_maybe.?.data);
+        try testing.expect(live_node_maybe != null);
+        try testing.expectEqual(null, live_node_maybe.?.parent);
+        try testing.expectEqual(.load, live_node_maybe.?.action);
+        try testing.expectEqual(null, live_node_maybe.?.data);
     }
 
     // Test the history on data
@@ -79,13 +79,11 @@ test "dump history: simple moving average" {
     // Setup & apply the mov avg
     const one_third: f64 = 1.0 / 3.0;
     var weights = [_]f64{ one_third, one_third, one_third };
-    const child = try seriez.applyActionActive(.{ .stencil = .{
+    _ = try seriez.applyActionActive(.{ .stencil = .{
         .boundary = .flat,
         .position = .centre,
         .weights = &weights,
     } });
-    const node = seriez.history.all.get(child).?;
-    log.debug("child action: {}\n", .{node.action});
 
     // Dump results to a buffer for comparison
     var dump_buf: [1024]u8 = undefined;

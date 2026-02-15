@@ -27,9 +27,9 @@ pub fn main(init: std.process.Init) !void {
     defer seriez.deinit(.{});
 
     try seriez.loadCsvFileActive(args[1]);
-    const action = try seriez.commonAction(.moving_avg, 3);
+    const action = try seriez.commonAction(.{ .moving_avg = .{ .length = 3 } });
     _ = try seriez.applyActionActive(action);
-    try seriez.dumpCsvActive("out/out.csv");
+    try seriez.dumpCsvFileActive("out/out.csv");
 
     const hist_path = "out/hist.seriez";
     seriez.dumpHistoryFile(hist_path) catch |err| switch (err) {

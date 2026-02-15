@@ -1,4 +1,5 @@
 const std = @import("std");
+const math = std.math;
 
 pub fn SlotMap(comptime T: type) type {
     return struct {
@@ -8,8 +9,8 @@ pub fn SlotMap(comptime T: type) type {
         slots: std.ArrayList(Slot),
 
         /// Index of `slots` that will be used on the next call of `insert`.
-        /// This will be null when the SlotMap is full.
-        free_head: ?usize,
+        /// free_head == slots.capacity is our primary indicator that the SlotMap is full.
+        free_head: usize,
 
         /// The number of active slots
         size: usize,
@@ -24,27 +25,23 @@ pub fn SlotMap(comptime T: type) type {
             generation: usize,
             content: union(enum) {
                 data: T,
-                next_free: ?usize,
+                next_free: usize,
             },
         };
 
         /// Initialises the underlying memory to have capacity equal to exactly num elements.
         /// Initialises generation & next_free to make it easier to work with.
         pub fn initCapacity(allocator: std.mem.Allocator, num: usize) !Self {
-            var slots = try std.ArrayList(Slot).initCapacity(allocator, num);
+            var slots: std.ArrayList(Slot) = try .initCapacity(allocator, num);
             slots.expandToCapacity();
-            for (slots.items, 1..) |*slot, next_free| {
-                slot.generation = 0;
-                slot.content = .{
-                    .next_free = if (next_free == slots.items.len) null else next_free,
-                };
-            }
 
-            return .{
+            var slot_map: Self = .{
                 .slots = slots,
                 .free_head = 0,
                 .size = 0,
             };
+            slot_map.zeroSlots(0, num);
+            return slot_map;
         }
 
         /// Deinit the underlying memory.
@@ -52,17 +49,41 @@ pub fn SlotMap(comptime T: type) type {
             slot_map.slots.deinit(allocator);
         }
 
-        /// Attempt to insert a value and return the key for later retrieval.
-        pub fn insertBounded(slot_map: *Self, value: T) !Key {
-            const free_head = slot_map.free_head orelse return error.OutOfMemory;
+        pub fn insert(slot_map: *Self, allocator: std.mem.Allocator, value: T) !Key {
+            if (slot_map.free_head == slot_map.slots.capacity) {
+                std.debug.assert(slot_map.size == slot_map.slots.capacity);
+                try slot_map.slots.ensureTotalCapacity(allocator, slot_map.size + 1);
+                slot_map.slots.expandToCapacity();
 
+                const new_slots = slot_map.slots.items[slot_map.size..];
+                slot_map.zeroSlots(slot_map.free_head, new_slots.len);
+            }
+            return slot_map.insertAssumingCapacity(value);
+        }
+
+        fn zeroSlots(slot_map: *Self, start: usize, count: usize) void {
+            for (slot_map.slots.items[start .. start + count], 0..) |*slot, i| {
+                slot.* = .{
+                    .generation = 0,
+                    .content = .{
+                        .next_free = start + i + 1,
+                    },
+                };
+            }
+        }
+
+        pub fn insertAssumingCapacity(slot_map: *Self, value: T) Key {
+            std.debug.assert(slot_map.free_head < slot_map.slots.capacity);
+
+            const free_head = slot_map.free_head;
             // Get a ptr to the slot, and assert:
-            //  this free slot is actulaly free, and
+            //  this free slot is actually free and points to a free slot
             var slot = &slot_map.slots.items[free_head];
             {
                 std.debug.assert(slot.generation % 2 == 0);
                 std.debug.assert(slot.content == .next_free);
-                if (slot.content.next_free) |next_free| {
+                const next_free = slot.content.next_free;
+                if (next_free < slot_map.slots.capacity) {
                     std.debug.assert(slot_map.slots.items[next_free].generation % 2 == 0);
                 }
             }
@@ -76,6 +97,11 @@ pub fn SlotMap(comptime T: type) type {
                 .index = free_head,
                 .generation = slot.generation,
             };
+        }
+
+        pub fn insertBounded(slot_map: *Self, value: T) !Key {
+            if (slot_map.free_head == slot_map.slots.capacity) return error.OutOfMemory;
+            return slot_map.insertAssumingCapacity(value);
         }
 
         /// Removes a key from the slot map, returning the value at the key if the
@@ -159,24 +185,24 @@ test SlotMap {
     const S = struct { x: usize };
     const s1: S = .{ .x = 1 };
     const s2: S = .{ .x = 2 };
-    var map: SlotMap(S) = try .initCapacity(allocator, 2);
+    var map: SlotMap(S) = try .initCapacity(allocator, 1);
     defer map.deinit(allocator);
 
     // Basic insert/get
-    const k1 = try map.insertBounded(s1);
+    const k1 = map.insertAssumingCapacity(s1);
     {
         const s1_maybe = map.get(k1);
         try std.testing.expectEqualDeep(s1, s1_maybe.?.*);
     }
-    const k2 = try map.insertBounded(s2);
+
+    // InsertBounded should fail
+    try std.testing.expectError(error.OutOfMemory, map.insertBounded(s2));
+    const k2 = try map.insert(allocator, s2);
     {
         const s2_maybe = map.get(k2);
         try std.testing.expectEqualDeep(s2, s2_maybe.?.*);
     }
     try std.testing.expectEqual(map.size, 2);
-
-    // InsertBounded should fail
-    try std.testing.expectError(error.OutOfMemory, map.insertBounded(.{ .x = 3 }));
 
     // Remove valid key, then remove/get expired key
     try std.testing.expectEqualDeep(s1, map.remove(k1).?);
@@ -186,7 +212,7 @@ test SlotMap {
 
     // Available space should be reusable
     const s3: S = .{ .x = 3 };
-    const k3 = try map.insertBounded(s3);
+    const k3 = map.insertAssumingCapacity(s3);
     {
         const s3_maybe = map.get(k3);
         try std.testing.expectEqualDeep(s3, s3_maybe.?.*);

@@ -7,20 +7,21 @@ const log = utils.log;
 const SlotMapNode = utils.SlotMap(HistoryNode);
 const act = @import("./Action.zig");
 
-const Seriez = @import("./Seriez.zig");
 const HistoryNode = @import("./HistoryNode.zig");
 
 pub const NodeKey = SlotMapNode.Key;
 
-/// Use the arena/io from the containing app state.
-seriez: *Seriez,
+arena_allocator: std.heap.ArenaAllocator,
+arena: std.mem.Allocator,
 
 all: SlotMapNode,
-live: NodeKey,
 roots: std.ArrayList(NodeKey),
 tagged: std.AutoHashMap(NodeKey, []u8),
+live: NodeKey,
 
 pub const History = @This();
+
+const max_history = 512;
 
 const Tagged = struct {
     key: SlotMapNode.Key,
@@ -58,24 +59,42 @@ const HistoryFileError = error{
     HistoryNotEmpty,
 };
 
-pub fn init(history: *History, seriez: *Seriez) !void {
-    const max_history = 512;
-    history.seriez = seriez;
+/// Inits with an allocator for future allocators, and initialises the state
+pub fn init(history: *History, allocator: std.mem.Allocator) !void {
+    history.arena_allocator = .init(allocator);
+    history.arena = history.arena_allocator.allocator();
 
-    const arena = seriez.arena;
+    try history.resetState();
+}
 
-    history.all = try .initCapacity(arena, max_history);
-    history.roots = try .initCapacity(arena, 1);
-    history.tagged = .init(arena);
+pub fn deinit(history: *History) void {
+    _ = history.arena_allocator.reset(.free_all);
+    history.arena_allocator.deinit();
+    history.live = undefined;
+}
 
-    const key_root = try history.all.insertBounded(.empty);
+/// Resets the history state to a default node
+pub fn resetState(history: *History) !void {
+    try history.clearState();
+
+    const key_root = history.all.insertAssumingCapacity(.empty);
     history.roots.appendAssumeCapacity(key_root);
     history.live = key_root;
 }
 
+/// Completely clears the history state to no nodes
+pub fn clearState(history: *History) !void {
+    _ = history.arena_allocator.reset(.retain_capacity);
+
+    const arena = history.arena;
+    history.all = try .initCapacity(arena, max_history);
+    history.roots = try .initCapacity(arena, 1);
+    history.tagged = .init(arena);
+}
+
 /// Returns a slice of NodeKeys by walking upstream or downstream of the node with `key`.
 /// Resulting slice is sorted so that parent nodes will have lower indices.
-pub fn walkNode(
+fn walkNode(
     history: *History,
     key: NodeKey,
     opts: struct { direction: enum { upstream, downstream } = .upstream },
@@ -102,7 +121,7 @@ fn walkUpstreamUntil(
     start: NodeKey,
     until: ?NodeKey,
 ) ![]NodeKey {
-    const arena = history.seriez.arena;
+    const arena = history.arena;
     var ancestors: std.ArrayList(NodeKey) = try .initCapacity(arena, 64);
     try ancestors.append(arena, start);
 
@@ -139,7 +158,7 @@ fn walkUpstream(history: *History, key: NodeKey) ![]NodeKey {
 /// Walks downstream from node `key` until a leaf node. Returns a slice of the keys of nodes walked.
 /// Resulting slice is sorted so that parent nodes will have lower indices.
 fn walkDownstream(history: *History, key: NodeKey) ![]NodeKey {
-    const arena = history.seriez.arena;
+    const arena = history.arena;
 
     // Construct a stack containing unprocessed child nodes
     var stack: std.ArrayList(NodeKey) = try .initCapacity(arena, 64);
@@ -180,7 +199,7 @@ pub fn dumpHistory(
     try writer.print("{d},{d}\n", .{ nodes_map.size, version });
 
     // Use a map to re-index nodes so the indices are continuous
-    var index_map: std.AutoHashMap(NodeKey, usize) = .init(history.seriez.arena);
+    var index_map: std.AutoHashMap(NodeKey, usize) = .init(history.arena);
     defer index_map.deinit();
     var key_iter = nodes_map.keyIterator();
     {
@@ -234,25 +253,18 @@ pub fn dumpHistory(
 
 /// Load history file.
 /// See `dumpHistory` for schema.
-pub fn loadHistoryFile(history: *History, file_path: []const u8) !void {
+pub fn loadHistory(history: *History, reader: *std.Io.Reader) !void {
     // Check history is clean and reset state
     if (history.all.size != 1) return HistoryFileError.HistoryNotEmpty;
     const root = history.all.get(history.live) orelse return HistoryFileError.HistoryNotEmpty;
     if (root.action != .none) return HistoryFileError.HistoryNotEmpty;
-    history.reset();
-
-    const file = try std.Io.Dir.cwd().openFile(history.seriez.io, file_path, .{ .mode = .read_only });
-    defer file.close(history.seriez.io);
-
-    var read_buf: [4096]u8 = undefined;
-    var file_reader = file.reader(history.seriez.io, &read_buf);
-    const f_reader = &file_reader.interface;
+    try history.clearState();
 
     // Read header
     var total_nodes: usize = 0;
     const max_nodes = 1024;
     {
-        const line = try f_reader.takeDelimiter('\n') orelse return HistoryFileError.UnexpectedEndOfFile;
+        const line = try reader.takeDelimiter('\n') orelse return HistoryFileError.UnexpectedEndOfFile;
         var line_reader: std.Io.Reader = .fixed(line);
 
         const n_nodes_str = try line_reader.takeDelimiter(',') orelse return HistoryFileError.UnexpectedEndOfLine;
@@ -272,7 +284,7 @@ pub fn loadHistoryFile(history: *History, file_path: []const u8) !void {
     var snodes_buf: [max_nodes]SimpleNode = undefined;
     var snodes: std.ArrayList(SimpleNode) = .initBuffer(&snodes_buf);
     for (0..total_nodes) |_| {
-        const line = try f_reader.takeDelimiter('\n') orelse return HistoryFileError.UnexpectedEndOfFile;
+        const line = try reader.takeDelimiter('\n') orelse return HistoryFileError.UnexpectedEndOfFile;
         var line_reader: std.Io.Reader = .fixed(line);
 
         const parent_index_str = try line_reader.takeDelimiter(',') orelse return HistoryFileError.UnexpectedEndOfLine;
@@ -295,7 +307,7 @@ pub fn loadHistoryFile(history: *History, file_path: []const u8) !void {
     // Finally read node actions
     std.debug.assert(snodes.items.len == total_nodes);
     for (snodes.items) |*node_tmp| {
-        const line = try f_reader.takeDelimiter('\n') orelse return HistoryFileError.UnexpectedEndOfFile;
+        const line = try reader.takeDelimiter('\n') orelse return HistoryFileError.UnexpectedEndOfFile;
         var line_reader: std.Io.Reader = .fixed(line);
 
         switch (node_tmp.action_tag) {
@@ -316,7 +328,7 @@ pub fn loadHistoryFile(history: *History, file_path: []const u8) !void {
                 const boundary = utils.enumFromString(act.Stencil.Boundary, boundary_str) catch return HistoryFileError.InvalidAction;
                 const position = utils.enumFromString(act.Stencil.Position, position_str) catch return HistoryFileError.InvalidAction;
                 const n_weights = std.mem.countScalar(u8, weights_str, ',') + 1;
-                const weights = try history.seriez.arena.alloc(f64, n_weights);
+                const weights = try history.arena.alloc(f64, n_weights);
                 var weight_reader: std.Io.Reader = .fixed(weights_str);
                 for (weights) |*weight| {
                     const weight_str = try weight_reader.takeDelimiter(',') orelse return HistoryFileError.InvalidAction;
@@ -335,7 +347,7 @@ pub fn loadHistoryFile(history: *History, file_path: []const u8) !void {
     }
 
     // Check the file ended
-    if (f_reader.peekByte()) |_| {
+    if (reader.peekByte()) |_| {
         return HistoryFileError.UnexpectedLines;
     } else |err| switch (err) {
         error.EndOfStream => {},
@@ -353,12 +365,12 @@ pub fn loadHistoryFile(history: *History, file_path: []const u8) !void {
         const node = history.all.get(snode.key).?;
         if (snode.parent_index == i) {
             node.parent = null;
-            try history.roots.append(history.seriez.arena, snode.key);
+            try history.roots.append(history.arena, snode.key);
         } else {
             const parent_key = snodes.items[snode.parent_index].key;
             node.parent = parent_key;
             const parent_node = history.all.get(parent_key).?;
-            try parent_node.children.append(history.seriez.arena, snode.key);
+            try parent_node.children.append(history.arena, snode.key);
         }
     }
 
@@ -444,7 +456,7 @@ fn computeNodesQueue(history: *History, queue: []NodeKey) !usize {
 
     var materialised: usize = 0;
 
-    const arena = history.seriez.arena;
+    const arena = history.arena;
     var y_child: std.ArrayList(f64) = undefined;
 
     // If >=2 computations, use 2 rotating buffers.
@@ -528,29 +540,6 @@ fn computeNodesQueue(history: *History, queue: []NodeKey) !usize {
 
     materialised += 1;
     return materialised;
-}
-
-/// Resets the history by deleting all nodes and their data
-pub fn reset(history: *History) void {
-    const arena = history.seriez.arena;
-
-    {
-        var iterator = history.all.keyIterator();
-        while (iterator.next()) |key| {
-            var node = history.all.remove(key).?;
-            node.deinit(arena);
-        }
-    }
-    history.live = undefined;
-    history.roots.shrinkRetainingCapacity(0);
-    {
-        var iterator = history.tagged.valueIterator();
-        while (iterator.next()) |value_ptr| {
-            const tag_name = value_ptr.*;
-            arena.free(tag_name);
-        }
-        history.tagged.clearRetainingCapacity();
-    }
 }
 
 const _DebugOpts = struct {

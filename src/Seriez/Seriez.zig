@@ -38,6 +38,32 @@ const StateError = error{
 
 pub const Seriez = @This();
 
+/// Convenience function to generate common actions
+const MovingAvgOpts = struct {
+    boundary: act.Stencil.Boundary = .flat,
+    position: act.Stencil.Position = .centre,
+    length: usize,
+};
+
+pub fn commonAction(seriez: *Seriez, action_opts: union(enum) {
+    moving_avg: MovingAvgOpts,
+}) !act.Action {
+    switch (action_opts) {
+        .moving_avg => |opts| {
+            if (opts.length == 0) return act.ActionError.InvalidParameter;
+            const weights = try seriez.arena.alloc(f64, opts.length);
+            const weight: f64 = 1 / @as(f64, @floatFromInt(opts.length));
+            @memset(weights, weight);
+            const stencil: act.Stencil = .{
+                .boundary = opts.boundary,
+                .position = opts.position,
+                .weights = weights,
+            };
+            return .{ .stencil = stencil };
+        },
+    }
+}
+
 /// Initialises the app state using an arena. Any objects owned
 /// are expected to use the same io and arena.
 pub fn init(
@@ -55,7 +81,7 @@ pub fn init(
     seriez.io = io;
 
     // Allocate memory for history nodes throughout app lifetime
-    try seriez.history.init(seriez);
+    try seriez.history.init(seriez.arena);
 
     try log.init(io, .{
         .prefix = opts.log_prefix,
@@ -70,29 +96,12 @@ pub fn deinit(seriez: *Seriez, opts: struct {
         unreachable; // un-implemented
     }
 
+    log.deinit(seriez.io);
+    seriez.history.deinit();
+
     // Everything that used the arena gets freed
     _ = seriez.arena_allocator.reset(.free_all);
     seriez.arena_allocator.deinit();
-
-    log.deinit(seriez.io);
-}
-
-/// Convenience function to generate common actions
-pub fn commonAction(seriez: *Seriez, common: enum { moving_avg }, parameter: u8) !act.Action {
-    switch (common) {
-        .moving_avg => {
-            if (parameter % 2 == 0) return act.ActionError.InvalidParameter;
-            const weights = try seriez.arena.alloc(f64, parameter);
-            const weight: f64 = 1 / @as(f64, @floatFromInt(parameter));
-            @memset(weights, weight);
-            const stencil: act.Stencil = .{
-                .boundary = .flat,
-                .position = .centre,
-                .weights = weights,
-            };
-            return .{ .stencil = stencil };
-        },
-    }
 }
 
 /// Applies `action` on top of the currently active/live node to generate a new node.
@@ -305,13 +314,19 @@ pub fn newRoot(seriez: *Seriez) !NodeKey {
 
 /// Loads the state in a saved history file. Requires a clean history state.
 pub fn loadHistoryFile(seriez: *Seriez, file_path: []const u8) !void {
-    try seriez.history.loadHistoryFile(file_path);
+    const file = try std.Io.Dir.cwd().openFile(seriez.io, file_path, .{ .mode = .read_only });
+    defer file.close(seriez.io);
+
+    var read_buf: [4096]u8 = undefined;
+    var file_reader = file.reader(seriez.io, &read_buf);
+
+    try seriez.history.loadHistory(&file_reader.interface);
 }
 
 /// Loads the state in a saved history file. Will delete the current history state.
 pub fn loadHistoryFileForce(seriez: *Seriez, file_path: []const u8) !void {
-    seriez.history.reset();
-    try seriez.history.loadHistoryFile(file_path);
+    seriez.history.clearState();
+    try seriez.loadHistoryFile(file_path);
 }
 
 /// Dumps the History into a file
@@ -365,14 +380,10 @@ pub fn dumpHistoryFileForce(seriez: *Seriez, file_path: []const u8) !void {
             else => return err,
         };
     }
-
     const tmp_path = name_writer.buffered();
 
     // create and write to the tmp file.
-    try seriez.history.dumpHistory(tmp_path, .{
-        .truncate = true,
-        .exclusive = true,
-    });
+    try seriez.dumpHistoryFile(tmp_path);
 
     // Rename tmp file to overwrite, deleting tmp if the process fails.
     cwd.rename(tmp_path, cwd, file_path, io) catch |err| {
